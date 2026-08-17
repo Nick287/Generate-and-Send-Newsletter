@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Any
 
 from agent_framework import (
@@ -27,6 +27,7 @@ from agent_framework import (
 )
 from pydantic import BaseModel, Field
 
+from core.models import AppConfig, Article, FeedSource
 from core.utils import (
     log_event,
     tg,
@@ -43,10 +44,28 @@ from steps.step5_send import run as _step5_send
 # ── Shared workflow state | 共享工作流状态 ───────────────────────────
 
 
+def _encode_dataclass(value: Any) -> Any:
+    """``asdict`` for dataclass instances, pass-through for anything else.
+    dataclass 实例转 dict，其他值原样返回。"""
+    if is_dataclass(value) and not isinstance(value, type):
+        return asdict(value)
+    return value
+
+
 @dataclass
 class PipelineState:
     """Shared state passed between workflow executors via edges.
-    通过边在工作流 executor 之间传递的共享状态。"""
+    通过边在工作流 executor 之间传递的共享状态。
+
+    Implements ``to_dict()``/``from_dict()`` because newer agent-framework
+    releases (>= 1.4; 1.3.0 still worked) require every type passed to
+    :func:`register_state_type` to be a Pydantic model or to expose that pair —
+    plain dataclasses are no longer encoded automatically.
+    较新的 agent-framework（>= 1.4，1.3.0 仍可用）要求传给
+    :func:`register_state_type` 的类型必须是 Pydantic 模型或自带
+    ``to_dict()``/``from_dict()``（普通 dataclass 不再自动序列化），
+    因此这里显式实现这两个方法。
+    """
 
     config: Any = None
     feeds: list = field(default_factory=list)
@@ -59,6 +78,65 @@ class PipelineState:
     dry_run: bool = False
     to_override: str | None = None
     error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Encode to a plain JSON-compatible mapping.
+        编码为纯 JSON 兼容映射。
+
+        ``config``/``feeds``/``articles`` hold dataclasses → flattened with
+        ``asdict``. ``logger`` is a live :class:`logging.Logger` (unpicklable)
+        → only its name survives; :meth:`from_dict` re-resolves it.
+        """
+        return {
+            "config": _encode_dataclass(self.config),
+            "feeds": [_encode_dataclass(f) for f in self.feeds],
+            "date_label": self.date_label,
+            "logger": (
+                self.logger.name
+                if isinstance(self.logger, logging.Logger)
+                else None
+            ),
+            "articles": [_encode_dataclass(a) for a in self.articles],
+            "stories": list(self.stories),
+            "curate_meta": dict(self.curate_meta),
+            "html_body": self.html_body,
+            "dry_run": self.dry_run,
+            "to_override": self.to_override,
+            "error": self.error,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> "PipelineState":
+        """Rebuild from :meth:`to_dict` output (the ``type`` discriminator that
+        agent-framework injects is ignored).
+        从 :meth:`to_dict` 的输出重建（忽略 agent-framework 注入的 ``type`` 键）。"""
+        data = {k: v for k, v in dict(payload).items() if k != "type"}
+
+        config = data.get("config")
+        logger_name = data.get("logger")
+        return cls(
+            config=AppConfig(**config) if isinstance(config, dict) else config,
+            feeds=[
+                FeedSource(**f) if isinstance(f, dict) else f
+                for f in data.get("feeds") or []
+            ],
+            date_label=data.get("date_label", ""),
+            logger=(
+                logging.getLogger(logger_name)
+                if isinstance(logger_name, str)
+                else None
+            ),
+            articles=[
+                Article(**a) if isinstance(a, dict) else a
+                for a in data.get("articles") or []
+            ],
+            stories=list(data.get("stories") or []),
+            curate_meta=dict(data.get("curate_meta") or {}),
+            html_body=data.get("html_body", ""),
+            dry_run=bool(data.get("dry_run", False)),
+            to_override=data.get("to_override"),
+            error=data.get("error"),
+        )
 
 
 @dataclass
